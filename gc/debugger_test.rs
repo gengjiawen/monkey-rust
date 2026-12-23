@@ -188,7 +188,8 @@ mod tests {
         assert_eq!(local(frame, "x", 0).value.as_ref().unwrap().display, "1");
         assert_eq!(local(frame, "x", 1).value.as_ref().unwrap().display, "2");
 
-        // The never-taken branch left its slot unwritten.
+        // The never-taken branch left its slot unwritten, and nothing after
+        // the `if` reads `ghost`, so no convergence slot is allocated for it.
         let ghost = local(frame, "ghost", 2);
         assert!(!ghost.initialized);
         assert!(ghost.value.is_none());

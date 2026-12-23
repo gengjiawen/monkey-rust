@@ -928,11 +928,7 @@ impl GcVM {
     }
 
     fn build_array(&mut self, start: usize, end: usize) -> Vec<GcRef> {
-        let mut elements = Vec::with_capacity(end - start);
-        for i in start..end {
-            elements.push(self.stack[i]);
-        }
-        elements
+        self.stack[start..end].to_vec()
     }
 
     fn build_hash(

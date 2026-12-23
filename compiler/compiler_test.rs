@@ -520,15 +520,23 @@ mod tests {
     #[test]
     fn condition_arms_without_values_emit_null() {
         let tests = vec![CompilerTestCase {
+            // The arm ends in a `let`, so its value is null — as is the empty
+            // else arm's. The prologue and the copy before the jump are the
+            // convergence slot `y` means after the branch, pinned in full by
+            // `branch_arms_converge_on_a_slot_picked_before_them`.
             input: "if (true) { let y = 1; } else {};",
             expected_constants: vec![Object::Integer(1)],
             expected_instructions: vec![
                 make_instructions(OpTrue, &[]),
-                make_instructions(OpJumpNotTruthy, &[14]),
-                make_instructions(OpConst, &[0]),
-                make_instructions(OpSetGlobal, &[0]),
                 make_instructions(OpNull, &[]),
-                make_instructions(OpJump, &[15]),
+                make_instructions(OpSetGlobal, &[0]),
+                make_instructions(OpJumpNotTruthy, &[24]),
+                make_instructions(OpConst, &[0]),
+                make_instructions(OpSetGlobal, &[1]),
+                make_instructions(OpNull, &[]),
+                make_instructions(OpGetGlobal, &[1]),
+                make_instructions(OpSetGlobal, &[0]),
+                make_instructions(OpJump, &[25]),
                 make_instructions(OpNull, &[]),
                 make_instructions(OpPop, &[]),
             ],
@@ -1102,5 +1110,116 @@ mod tests {
             "unexpected error: {}",
             err
         );
+    }
+
+    /// A block is skippable, so the slot a name means after the branch has to
+    /// be one picked before it: seeded with the binding in force there, and
+    /// written by whichever arm runs, at its end (see #335).
+    #[test]
+    fn branch_arms_converge_on_a_slot_picked_before_them() {
+        let tests = vec![
+            CompilerTestCase {
+                input: "let x = 1; if (true) { let x = 2; } x;",
+                expected_constants: vec![Object::Integer(1), Object::Integer(2)],
+                expected_instructions: vec![
+                    make_instructions(OpConst, &[0]),
+                    make_instructions(OpSetGlobal, &[0]),
+                    make_instructions(OpTrue, &[]),
+                    // The convergence slot, seeded from the binding the
+                    // condition left in force.
+                    make_instructions(OpGetGlobal, &[0]),
+                    make_instructions(OpSetGlobal, &[1]),
+                    make_instructions(OpJumpNotTruthy, &[32]),
+                    make_instructions(OpConst, &[1]),
+                    make_instructions(OpSetGlobal, &[2]),
+                    make_instructions(OpNull, &[]),
+                    // The arm's own binding, copied in after its value.
+                    make_instructions(OpGetGlobal, &[2]),
+                    make_instructions(OpSetGlobal, &[1]),
+                    make_instructions(OpJump, &[33]),
+                    make_instructions(OpNull, &[]),
+                    make_instructions(OpPop, &[]),
+                    // `x` means the convergence slot from here on.
+                    make_instructions(OpGetGlobal, &[1]),
+                    make_instructions(OpPop, &[]),
+                ],
+            },
+            // A name neither arm inherits converges the same way, on a slot
+            // seeded with null: an arm that does not bind it must leave the
+            // name worth null rather than the other arm's unwritten slot.
+            CompilerTestCase {
+                input: "if (true) { let n = 2; } else { let n = 3; } n;",
+                expected_constants: vec![Object::Integer(2), Object::Integer(3)],
+                expected_instructions: vec![
+                    make_instructions(OpTrue, &[]),
+                    make_instructions(OpNull, &[]),
+                    make_instructions(OpSetGlobal, &[0]),
+                    make_instructions(OpJumpNotTruthy, &[24]),
+                    make_instructions(OpConst, &[0]),
+                    make_instructions(OpSetGlobal, &[1]),
+                    make_instructions(OpNull, &[]),
+                    make_instructions(OpGetGlobal, &[1]),
+                    make_instructions(OpSetGlobal, &[0]),
+                    make_instructions(OpJump, &[37]),
+                    make_instructions(OpConst, &[1]),
+                    make_instructions(OpSetGlobal, &[2]),
+                    make_instructions(OpNull, &[]),
+                    make_instructions(OpGetGlobal, &[2]),
+                    make_instructions(OpSetGlobal, &[0]),
+                    make_instructions(OpPop, &[]),
+                    make_instructions(OpGetGlobal, &[0]),
+                    make_instructions(OpPop, &[]),
+                ],
+            },
+        ];
+
+        run_compiler_test(tests);
+    }
+
+    #[test]
+    fn if_else_dispatch_chain_keeps_local_slots_linear() {
+        // Without live-out filtering, a 25-branch `if / else` chain with one
+        // branch-local `let` per arm would allocate 25 + 25*26/2 = 350 local
+        // slots and fail the 256-local limit.
+        let mut body = "0".to_string();
+        for i in (1..=25).rev() {
+            body = format!("if (x == {i}) {{ let v{i} = {i}; v{i} }} else {{ {body} }}");
+        }
+        let source = format!("let f = fn(x) {{ {body} }}; f(25);");
+        let program = parse(&source).unwrap();
+        let mut compiler = Compiler::new();
+        let bytecode = compiler
+            .compile(&program)
+            .expect("25-branch dispatch should stay well under 256 locals");
+        let Some(Object::CompiledFunction(func)) = bytecode
+            .constants
+            .iter()
+            .find_map(|c| matches!(c.as_ref(), Object::CompiledFunction(_)).then_some(c.as_ref()))
+        else {
+            panic!("expected compiled function constant");
+        };
+        // 1 parameter (`x`) + 25 branch-local `let`s, zero convergence slots.
+        assert_eq!(func.num_locals, 26);
+    }
+
+    #[test]
+    fn unread_branch_temporary_does_not_capture_outer_local() {
+        // `tmp` is only used inside `helper`'s branch and never read after it,
+        // so `helper` must not capture `outer`'s `tmp` as a free variable.
+        let source =
+            "let outer = fn() { let tmp = 1; let helper = fn(c) { if (c) { let tmp = 2; tmp } }; helper }; outer();";
+        let program = parse(source).unwrap();
+        let mut compiler = Compiler::new();
+        let bytecode = compiler.compile(&program).unwrap();
+        let helper_const_index = bytecode
+            .constants
+            .iter()
+            .position(|c| matches!(c.as_ref(), Object::CompiledFunction(f) if f.name == "helper"))
+            .expect("expected helper function constant");
+        let debug = bytecode
+            .function_debug_info
+            .get(&helper_const_index)
+            .expect("expected helper debug info");
+        assert!(debug.free_names.is_empty(), "unexpected captures: {:?}", debug.free_names);
     }
 }
