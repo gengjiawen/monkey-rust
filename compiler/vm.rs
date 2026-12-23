@@ -465,11 +465,7 @@ impl VM {
         }
     }
     fn build_array(&self, start: usize, end: usize) -> Vec<Rc<Object>> {
-        let mut elements = Vec::with_capacity(end - start);
-        for i in start..end {
-            elements.push(Rc::clone(&self.stack[i]));
-        }
-        return elements;
+        return self.stack[start..end].to_vec();
     }
 
     // Object's Hash impl only covers Integer/Boolean/String, which have no
