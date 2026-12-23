@@ -151,4 +151,36 @@ mod tests {
         assert_eq!(shadowed("if (c) { let f = fn() { let x = 1; x }; }"), vec!["f"]);
         assert_eq!(shadowed("if (c) { let f = fn() { if (d) { let x = 1; } x }; }"), vec!["f"]);
     }
+
+    #[test]
+    fn live_if_shadows_skips_branch_local_temporaries() {
+        let Ok(Node::Program(program)) = parser::parse(
+            "fn(x) { if (x == 1) { let a = 1; a } else { if (x == 2) { let b = 2; b } else { 0 } } }",
+        ) else {
+            panic!("expected function to parse");
+        };
+        let Some(Statement::Expr(Expression::FUNCTION(func))) = program.body.first() else {
+            panic!("expected function expression");
+        };
+        let live = crate::symbol_table::live_if_shadows(&func.body);
+        assert!(live.values().all(Vec::is_empty), "{:?}", live);
+    }
+
+    #[test]
+    fn live_if_shadows_keeps_names_read_after_or_captured_by_later_closures() {
+        let Ok(Node::Program(program)) = parser::parse(
+            "fn(c1, c2) { let x = 1; if (c1) { let x = 2; let dead = 9; } let f = fn() { if (c2) { let x = 3; } else { let x = 4; } x }; f() }",
+        ) else {
+            panic!("expected function to parse");
+        };
+        let Some(Statement::Expr(Expression::FUNCTION(func))) = program.body.first() else {
+            panic!("expected function expression");
+        };
+        let live = crate::symbol_table::live_if_shadows(&func.body);
+        let Some(Statement::Expr(Expression::IF(outer_if))) = func.body.body.get(1) else {
+            panic!("expected outer if as second statement");
+        };
+        // `x` is read by `f`'s convergence seed; `dead` is never read after the branch.
+        assert_eq!(live.get(&(outer_if as *const _)), Some(&vec!["x".to_string()]));
+    }
 }

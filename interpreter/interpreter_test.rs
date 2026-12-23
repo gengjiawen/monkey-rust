@@ -245,6 +245,15 @@ mod tests {
             ),
             ("let x = 1; if (if (true) { let x = 2; false }) { let x = 3; } else { 0 } x", "2"),
             ("let x = 1; if (if (true) { let x = 2; true }) { 0 } else { 0 } x", "2"),
+            ("let x = 1; fn() { if (false) { let x = 2; 0 } else { x } }()", "1"),
+            (
+                "let outer = fn() { let x = 1; let f = fn() { if (false) { let x = 2; 0 } else { x } }; f() }; outer()",
+                "1",
+            ),
+            (
+                "let outer = fn(c1, c2) { let x = 1; if (c1) { let x = 2; } let f = fn() { if (c2) { let x = 3; } else { let x = 4; } x }; f() }; outer(false, true)",
+                "3",
+            ),
         ];
         apply_test(&test_case);
     }

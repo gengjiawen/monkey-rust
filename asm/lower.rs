@@ -3,7 +3,7 @@
 //! compiler's `SymbolTable`, and every dynamic operation through the frozen
 //! `rt_*` ABI. No IR, no register allocation, no optimization.
 
-use compiler::symbol_table::{shadowed_names, Symbol, SymbolScope, SymbolTable};
+use compiler::symbol_table::{live_if_shadows, shadowed_names, Symbol, SymbolScope, SymbolTable};
 use object::builtins::BuiltIns;
 use parser::ast::{
     BlockStatement, ClassDeclaration, Expression, FunctionDeclaration, Let, Literal,
@@ -11,6 +11,7 @@ use parser::ast::{
 };
 use parser::lexer::token::{Span, TokenKind};
 use parser::validation::validate_program;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::emitter::{
@@ -32,13 +33,21 @@ fn main_epilogue_label(dialect: AsmDialect) -> String {
     format!("{}main_exit", dialect.local_label_prefix())
 }
 
-/// A name an `if` can rebind: what it meant on entry to the arms, and the slot
-/// every arm converges on so it means one thing after the branch. `before` is
-/// the slot itself for a name that had no binding before the branch.
+/// A name an `if` can rebind and that code after the `if` may observe: what it
+/// meant on entry to the arms (`None` when unbound before the branch), and the
+/// slot every arm converges on.
 struct Shadow {
     name: String,
-    before: Rc<Symbol>,
+    before: Option<Rc<Symbol>>,
     slot: Rc<Symbol>,
+}
+
+/// Pre-branch state of an arm-bound name that does not need a convergence slot
+/// (nothing after the `if` reads it), so lowering `consequent` cannot leak its
+/// `let` into `alternate`.
+enum ArmSaved {
+    Restore(String, Rc<Symbol>),
+    Unbind(String),
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +116,7 @@ pub fn lower_node(
         emitter: Emitter::new(dialect),
         symbols,
         epilogues: vec![exit_label.clone()],
+        live_shadows: vec![None],
     };
 
     let mut completion = StatementCompletion::Empty;
@@ -146,6 +156,9 @@ struct Lowerer<'a> {
     /// Return statements branch to the top label; bottom is `main`'s
     /// epilogue (top-level `return` ends the program).
     epilogues: Vec<String>,
+    /// Per-scope live-after-`if` filter (mirroring `compiler::compiler`): `None`
+    /// for top-level `main`, `Some(...)` for function and method bodies.
+    live_shadows: Vec<Option<HashMap<*const IF, Vec<String>>>>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -162,9 +175,10 @@ impl<'a> Lowerer<'a> {
         cleaned
     }
 
-    fn enter_scope(&mut self) {
+    fn enter_scope(&mut self, body: &BlockStatement) {
         let outer = std::mem::replace(&mut self.symbols, SymbolTable::new());
         self.symbols = SymbolTable::new_enclosed_symbol_table(outer);
+        self.live_shadows.push(Some(live_if_shadows(body)));
     }
 
     fn leave_scope(&mut self) {
@@ -176,6 +190,7 @@ impl<'a> Lowerer<'a> {
             .as_ref()
             .clone();
         self.symbols = outer;
+        self.live_shadows.pop();
     }
 
     /// Lowers one statement and reports how it affects the enclosing block's
@@ -265,40 +280,55 @@ impl<'a> Lowerer<'a> {
         });
     }
 
-    /// Gives every name an arm of `if_node` can rebind a slot of its own,
-    /// seeded with the binding in force here, and emits the seeding copies.
+    /// Gives every name an arm of `if_node` can rebind — and that code after
+    /// the `if` may still read — a convergence slot seeded with the binding in
+    /// force here, and records how to restore non-converged arm bindings
+    /// between `consequent` and `alternate`.
     ///
-    /// Blocks are not scopes in Monkey, but a jump can skip one, so the slot a
-    /// name means after the branch has to be picked before it — see
-    /// `compiler::symbol_table::shadowed_names`. The name keeps meaning the
-    /// old binding until the `let` that rebinds it, so the slot is not
-    /// installed yet; a name with no binding at all is the exception, and
-    /// starts the arms on the slot so that an arm not binding it reads the
-    /// null seed rather than the other arm's slot.
-    ///
-    /// The copies go through the accumulator, which holds the already-lowered
-    /// condition, so it waits on the machine stack.
-    fn declare_shadow_slots(&mut self, if_node: &IF) -> Result<Vec<Shadow>, LowerError> {
-        let names = shadowed_names(if_node);
-        if names.is_empty() {
-            return Ok(Vec::new());
+    /// The seeding copies go through the accumulator, which holds the
+    /// already-lowered condition, so it waits on the machine stack.
+    fn declare_shadow_slots(
+        &mut self,
+        if_node: &IF,
+    ) -> Result<(Vec<Shadow>, Vec<ArmSaved>), LowerError> {
+        let all_names = shadowed_names(if_node);
+        let converge_names = match self.live_shadows.last().and_then(Option::as_ref) {
+            Some(live_map) => live_map
+                .get(&(if_node as *const IF))
+                .cloned()
+                .unwrap_or_default(),
+            None => all_names.clone(),
+        };
+        let converge_set: HashSet<&str> = converge_names.iter().map(String::as_str).collect();
+        let mut saved = Vec::new();
+        for name in all_names {
+            if converge_set.contains(name.as_str()) {
+                continue;
+            }
+            if let Some(local) = self.symbols.resolve_local(&name) {
+                saved.push(ArmSaved::Restore(name, local));
+            } else if self.symbols.is_defined_in_outer(&name) {
+                saved.push(ArmSaved::Unbind(name));
+            }
+        }
+        if converge_names.is_empty() {
+            return Ok((Vec::new(), saved));
         }
         self.emitter
             .without_span(|emitter| emitter.push_acc("condition"));
         let mut shadows = Vec::new();
-        for name in names {
+        for name in converge_names {
             let slot = self.symbols.declare_slot(&name);
             let before = match self.symbols.resolve(name.clone()) {
                 Some(before) => {
                     self.load_symbol(&before, &if_node.span)?;
-                    before
+                    Some(before)
                 }
                 None => {
                     self.emitter.without_span(|emitter| {
                         emitter.load_imm64("x0", NULL_VALUE, "shadow seed: null");
                     });
-                    self.symbols.rebind(&name, Rc::clone(&slot));
-                    Rc::clone(&slot)
+                    None
                 }
             };
             self.store_accumulator(&slot, &if_node.span, &format!("shadow {}", name));
@@ -310,39 +340,79 @@ impl<'a> Lowerer<'a> {
         }
         self.emitter
             .without_span(|emitter| emitter.pop("x0", "condition"));
-        Ok(shadows)
+        Ok((shadows, saved))
+    }
+
+    fn restore_non_converged(&mut self, saved: &[ArmSaved]) {
+        for entry in saved {
+            match entry {
+                ArmSaved::Restore(name, symbol) => {
+                    self.symbols.rebind(name, Rc::clone(symbol));
+                }
+                ArmSaved::Unbind(name) => {
+                    self.symbols.unbind(name);
+                }
+            }
+        }
     }
 
     /// An arm of an `if`, followed by the copies that make every shadowed name
     /// mean one slot after the branch. The arm's value is in `x0`, so it goes
-    /// on the machine stack while the copies use the accumulator.
+    /// on the machine stack once around all copies that actually need to run.
     fn lower_if_branch(
         &mut self,
         block: &BlockStatement,
         shadows: &[Shadow],
+        saved: &[ArmSaved],
     ) -> Result<(), LowerError> {
+        let entry: Vec<Option<Rc<Symbol>>> = shadows
+            .iter()
+            .map(|shadow| {
+                shadow
+                    .before
+                    .clone()
+                    .or_else(|| self.symbols.resolve_local(&shadow.name))
+            })
+            .collect();
         self.lower_block_value(block)?;
-        for shadow in shadows {
-            let current = self
-                .symbols
-                .resolve(shadow.name.clone())
-                .unwrap_or_else(|| Rc::clone(&shadow.before));
-            if !Rc::ptr_eq(&current, &shadow.before) {
-                self.emitter
-                    .without_span(|emitter| emitter.push_acc("block value"));
-                self.load_symbol(&current, &block.span)?;
-                self.store_accumulator(
-                    &shadow.slot,
-                    &block.span,
-                    &format!("shadow {}", shadow.name),
-                );
-                self.emitter
-                    .without_span(|emitter| emitter.pop("x0", "block value"));
+        let mut copies = Vec::new();
+        for (shadow, entry_symbol) in shadows.iter().zip(entry.iter()) {
+            let current = match shadow.before {
+                Some(_) => self
+                    .symbols
+                    .resolve(shadow.name.clone())
+                    .or_else(|| shadow.before.clone()),
+                None => self.symbols.resolve_local(&shadow.name),
+            };
+            let changed = match (&current, entry_symbol) {
+                (Some(cur), Some(ent)) => !Rc::ptr_eq(cur, ent),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if changed {
+                if let Some(cur) = current {
+                    copies.push((cur, Rc::clone(&shadow.slot), shadow.name.as_str()));
+                }
             }
             // The other arm compiles against the bindings this one started
-            // from, not the ones it made.
-            self.symbols.rebind(&shadow.name, Rc::clone(&shadow.before));
+            // from, not the ones it made. When `before` is `None`, leaving the
+            // first arm's own slot untouched lets an `else` that reads it still
+            // see `null` without aliasing the convergence slot.
+            if let Some(before) = &shadow.before {
+                self.symbols.rebind(&shadow.name, Rc::clone(before));
+            }
         }
+        if !copies.is_empty() {
+            self.emitter
+                .without_span(|emitter| emitter.push_acc("block value"));
+            for (current, slot, name) in copies {
+                self.load_symbol(&current, &block.span)?;
+                self.store_accumulator(&slot, &block.span, &format!("shadow {}", name));
+            }
+            self.emitter
+                .without_span(|emitter| emitter.pop("x0", "block value"));
+        }
+        self.restore_non_converged(saved);
         Ok(())
     }
 
@@ -448,7 +518,7 @@ impl<'a> Lowerer<'a> {
                 // itself, so the slots are picked against what it leaves, not
                 // against what was in force before it.
                 self.lower_expression(&if_node.condition)?;
-                let shadows = self.declare_shadow_slots(if_node)?;
+                let (shadows, saved) = self.declare_shadow_slots(if_node)?;
                 let else_label = self.emitter.new_label();
                 let end_label = self.emitter.new_label();
                 let comment = format!("if ({})", self.snippet(if_node.condition.span()));
@@ -456,13 +526,13 @@ impl<'a> Lowerer<'a> {
                     emitter.call_runtime("rt_truthy", &comment);
                     emitter.ins(&format!("cbz x0, {}", else_label));
                 });
-                self.lower_if_branch(&if_node.consequent, &shadows)?;
+                self.lower_if_branch(&if_node.consequent, &shadows, &saved)?;
                 self.emitter.with_span(&if_node.span.clone(), |emitter| {
                     emitter.ins(&format!("b {}", end_label));
                     emitter.label(&else_label);
                 });
                 match &if_node.alternate {
-                    Some(alternate) => self.lower_if_branch(alternate, &shadows)?,
+                    Some(alternate) => self.lower_if_branch(alternate, &shadows, &saved)?,
                     None => {
                         self.emitter.without_span(|emitter| {
                             emitter.load_imm64("x0", NULL_VALUE, "if without else: null");
@@ -737,7 +807,7 @@ impl<'a> Lowerer<'a> {
                 &function.span,
             );
         }
-        self.enter_scope();
+        self.enter_scope(&function.body);
         // Named self-reference (design §7): the name resolves to the closure
         // slot instead of an outer binding.
         if !function.name.is_empty() {
@@ -789,7 +859,7 @@ impl<'a> Lowerer<'a> {
                 &method.span,
             );
         }
-        self.enter_scope();
+        self.enter_scope(&method.body);
         // `this` is symbol 0, before the declared parameters, matching
         // compile_method in the bytecode compiler.
         self.symbols.define("this".to_string());

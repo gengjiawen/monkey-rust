@@ -65,9 +65,10 @@ const programs = [
   // A closure keeps observing the pre-redeclaration slot.
   'let v = 1; let g = fn() { v }; let v = 2; puts(g()); v;',
   // ... including when a block redeclares the name in between: the block
-  // writes the captured slot, but the `let` after it is unconditional again
-  // and starts a binding of its own.
+  // converges into a fresh slot rather than writing the captured one, and the
+  // `let` after it is unconditional again and starts a binding of its own.
   'let v = 1; let g = fn() { v }; if (false) { let v = 2; }; let v = 3; puts(g()); v;',
+  'let v = 1; let g = fn() { v }; if (1 < 2) { let v = 2; }; let v = 3; puts(g()); v;',
   'if (true) { let v = 1; let g = fn() { v }; }; let v = 2; puts(g()); v;',
   // `new` requires its callee to stay an identifier reference.
   'let a = 1; let b = new a(); b;',

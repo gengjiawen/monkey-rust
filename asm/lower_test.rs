@@ -201,6 +201,19 @@ fn a_let_inside_a_block_converges_on_a_slot_picked_before_it() {
     // reading what it captured.
     let text = assembly("if (true) { let x = 1; let f = fn() { x }; let x = 2; f() };");
     assert!(text.contains("5 global slot(s)"), "{}", text);
+
+    // Rebinding multiple shadowed names in one arm preserves the block value
+    // with a single push/pop pair around all convergence copies.
+    let text = assembly("let a = 1; let b = 2; if (true) { let a = 3; let b = 4; 99 } a + b;");
+    assert_eq!(text.matches("// block value").count(), 2, "{}", text);
+
+    // Inside a function, a branch-local temporary that nothing reads after the
+    // `if` allocates no convergence slot and does not capture an outer local.
+    let text = assembly(
+        "let outer = fn() { let tmp = 1; let helper = fn(c) { if (c) { let tmp = 2; tmp } }; helper }; outer();",
+    );
+    assert!(!text.contains("rt_get_free"), "{}", text);
+    assert!(!text.contains("shadow tmp"), "{}", text);
 }
 
 #[test]

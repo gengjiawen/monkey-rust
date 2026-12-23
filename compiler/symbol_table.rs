@@ -81,9 +81,35 @@ impl SymbolTable {
         return self.allocate(name);
     }
 
-    /// Points `name` at `symbol`, which must be one this scope handed out.
+    /// Points `name` at `symbol`, which must be one resolved in or allocated by
+    /// this scope.
     pub fn rebind(&mut self, name: &str, symbol: Rc<Symbol>) {
         self.symbols.insert(name.to_string(), symbol);
+    }
+
+    /// Looks up `name` in this scope only, without walking outer scopes or
+    /// capturing free variables.
+    pub fn resolve_local(&self, name: &str) -> Option<Rc<Symbol>> {
+        self.symbols.get(name).cloned()
+    }
+
+    /// Removes `name` from this scope's table so later lookups resolve through
+    /// enclosing scopes again.
+    pub fn unbind(&mut self, name: &str) {
+        self.symbols.remove(name);
+    }
+
+    /// Whether `name` is defined in any enclosing scope, without recording a
+    /// free-variable capture.
+    pub fn is_defined_in_outer(&self, name: &str) -> bool {
+        let mut outer = self.outer.as_deref();
+        while let Some(table) = outer {
+            if table.symbols.contains_key(name) {
+                return true;
+            }
+            outer = table.outer.as_deref();
+        }
+        return false;
     }
 
     fn allocate(&mut self, name: &str) -> Rc<Symbol> {
@@ -164,15 +190,178 @@ impl SymbolTable {
     }
 
     pub fn define_free(&mut self, original: Rc<Symbol>) -> Rc<Symbol> {
-        self.free_symbols.push(Rc::clone(&original));
+        let index = match self
+            .free_symbols
+            .iter()
+            .position(|existing| existing == &original)
+        {
+            Some(existing) => existing,
+            None => {
+                self.free_symbols.push(Rc::clone(&original));
+                self.free_symbols.len() - 1
+            }
+        };
         let symbol = Rc::new(Symbol {
             name: original.name.clone(),
-            index: self.free_symbols.len() - 1,
+            index,
             scope: SymbolScope::Free,
         });
         self.symbols
             .insert(original.name.clone(), Rc::clone(&symbol));
         return symbol;
+    }
+}
+
+/// For every `if` directly inside a closed scope body (`FunctionDeclaration` or
+/// `MethodDefinition`), the subset of [`shadowed_names`] that may still be read
+/// after that `if` executes.
+///
+/// Filtering out branch-local temporaries that nothing after the `if` observes
+/// keeps `if / else` dispatch chains linear in local slots (avoiding the
+/// 256-local VM limit) and prevents a branch temporary from spuriously
+/// capturing an outer function's same-named local as a free variable.
+///
+/// Top-level code does not use this filter because subsequent REPL lines
+/// (`Compiler::new_with_state`) can read any global bound by an earlier `if`.
+pub fn live_if_shadows(body: &BlockStatement) -> HashMap<*const IF, Vec<String>> {
+    let mut out = HashMap::new();
+    let mut live = HashSet::new();
+    collect_live_block_rev(body, &mut live, Some(&mut out));
+    return out;
+}
+
+fn collect_live_block_rev(
+    block: &BlockStatement,
+    live: &mut HashSet<String>,
+    mut out: Option<&mut HashMap<*const IF, Vec<String>>>,
+) {
+    for statement in block.body.iter().rev() {
+        collect_live_statement_rev(statement, live, out.as_deref_mut());
+    }
+}
+
+fn collect_live_statement_rev(
+    statement: &Statement,
+    live: &mut HashSet<String>,
+    mut out: Option<&mut HashMap<*const IF, Vec<String>>>,
+) {
+    match statement {
+        Statement::Let(let_statement) => {
+            // Unconditional `let` kills later reads of the old binding; its RHS
+            // runs before the rebinding and may still read the previous one.
+            live.remove(&let_statement.identifier.name);
+            collect_live_expression_rev(&let_statement.expr, live, out);
+        }
+        Statement::Class(class) => {
+            live.remove(&class.name.name);
+            for method in &class.methods {
+                let mut method_live = HashSet::new();
+                collect_live_block_rev(&method.body, &mut method_live, None);
+                method_live.remove("this");
+                method_live.remove(&class.name.name);
+                for param in &method.params {
+                    method_live.remove(&param.identifier.name);
+                }
+                live.extend(method_live);
+            }
+        }
+        Statement::Return(statement) => collect_live_expression_rev(&statement.argument, live, out),
+        Statement::SetProperty(statement) => {
+            collect_live_expression_rev(&statement.value, live, out.as_deref_mut());
+            collect_live_expression_rev(&statement.object, live, out);
+        }
+        Statement::Debugger(_) => {}
+        Statement::Expr(expression) => collect_live_expression_rev(expression, live, out),
+    }
+}
+
+fn collect_live_expression_rev(
+    expression: &Expression,
+    live: &mut HashSet<String>,
+    mut out: Option<&mut HashMap<*const IF, Vec<String>>>,
+) {
+    match expression {
+        Expression::IF(if_node) => {
+            let needed = if live.is_empty() {
+                Vec::new()
+            } else {
+                shadowed_names(if_node)
+                    .into_iter()
+                    .filter(|name| live.contains(name))
+                    .collect()
+            };
+            if let Some(map) = out.as_deref_mut() {
+                map.insert(if_node as *const IF, needed.clone());
+            }
+            let mut cons_live = live.clone();
+            collect_live_block_rev(&if_node.consequent, &mut cons_live, out.as_deref_mut());
+            let mut alt_live = live.clone();
+            if let Some(alternate) = &if_node.alternate {
+                collect_live_block_rev(alternate, &mut alt_live, out.as_deref_mut());
+            }
+            live.clear();
+            live.extend(cons_live);
+            live.extend(alt_live);
+            // Seeding runs right after the condition and reads every converged
+            // name, so those names are live at the end of the condition even if
+            // both arms rebind them unconditionally.
+            live.extend(needed);
+            collect_live_expression_rev(&if_node.condition, live, out);
+        }
+        Expression::PREFIX(unary) => collect_live_expression_rev(&unary.operand, live, out),
+        Expression::INFIX(binary) => {
+            collect_live_expression_rev(&binary.right, live, out.as_deref_mut());
+            collect_live_expression_rev(&binary.left, live, out);
+        }
+        Expression::FunctionCall(call) => {
+            for argument in call.arguments.iter().rev() {
+                collect_live_expression_rev(argument, live, out.as_deref_mut());
+            }
+            collect_live_expression_rev(&call.callee, live, out);
+        }
+        Expression::Index(index) => {
+            collect_live_expression_rev(&index.index, live, out.as_deref_mut());
+            collect_live_expression_rev(&index.object, live, out);
+        }
+        Expression::Property(property) => collect_live_expression_rev(&property.object, live, out),
+        Expression::New(new_expression) => {
+            for argument in new_expression.arguments.iter().rev() {
+                collect_live_expression_rev(argument, live, out.as_deref_mut());
+            }
+            live.insert(new_expression.callee.name.clone());
+        }
+        Expression::LITERAL(literal) => match literal {
+            Literal::Array(array) => {
+                for element in array.elements.iter().rev() {
+                    collect_live_expression_rev(element, live, out.as_deref_mut());
+                }
+            }
+            Literal::Hash(hash) => {
+                for (key, value) in hash.elements.iter().rev() {
+                    collect_live_expression_rev(value, live, out.as_deref_mut());
+                    collect_live_expression_rev(key, live, out.as_deref_mut());
+                }
+            }
+            Literal::Integer(_) | Literal::Boolean(_) | Literal::String(_) => {}
+        },
+        Expression::FUNCTION(function) => {
+            // A closure captures its free variables when evaluated; analyze its
+            // body in its own live set so its `if`s stay independent while its
+            // free reads propagate out to the enclosing scope.
+            let mut fn_live = HashSet::new();
+            collect_live_block_rev(&function.body, &mut fn_live, None);
+            if !function.name.is_empty() {
+                fn_live.remove(&function.name);
+            }
+            for param in &function.params {
+                fn_live.remove(&param.identifier.name);
+            }
+            live.extend(fn_live);
+        }
+        Expression::IDENTIFIER(identifier) => {
+            live.insert(identifier.name.clone());
+        }
+        Expression::This(_) => {}
     }
 }
 

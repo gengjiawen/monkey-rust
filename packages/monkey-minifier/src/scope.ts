@@ -211,7 +211,7 @@ function analyzeStatements(
   }
 }
 
-/** One `if` arm: its own block, mirroring compile_block_statement_as_value. */
+/** One `if` arm: its own block, mirroring compile_if_branch. */
 function analyzeBlock(
   block: BlockStatement,
   scope: Scope,

@@ -1,6 +1,6 @@
 use object::builtins::BuiltIns;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use object::Object;
@@ -13,18 +13,23 @@ use parser::validation::validate_program;
 
 use crate::op_code::Opcode::*;
 use crate::op_code::{make_instructions, Instructions, Opcode};
-use crate::symbol_table::{shadowed_names, Symbol, SymbolScope, SymbolTable};
+use crate::symbol_table::{live_if_shadows, shadowed_names, Symbol, SymbolScope, SymbolTable};
 
-/// A name an `if` can rebind: what it meant on entry to the arms, and the slot
-/// every arm converges on so it means one thing after the branch.
-///
-/// `before` is the slot itself when the name had no binding before the branch:
-/// there is nothing to restore between the arms, and the slot's null seed is
-/// what such a name is worth until an arm binds it.
+/// A name an `if` can rebind and that code after the `if` may observe: what it
+/// meant on entry to the arms (`None` when unbound before the branch), and the
+/// slot every arm converges on.
 struct Shadow {
     name: String,
-    before: Rc<Symbol>,
+    before: Option<Rc<Symbol>>,
     slot: Rc<Symbol>,
+}
+
+/// Pre-branch state of an arm-bound name that does not need a convergence slot
+/// (nothing after the `if` reads it), so compiling `consequent` cannot leak its
+/// `let` into `alternate`.
+enum ArmSaved {
+    Restore(String, Rc<Symbol>),
+    Unbind(String),
 }
 
 struct CompilationScope {
@@ -32,6 +37,10 @@ struct CompilationScope {
     last_instruction: EmittedInstruction,
     previous_instruction: EmittedInstruction,
     debug_info: DebugInfo,
+    /// Present in closed scopes (functions/methods) to filter `if` convergence
+    /// slots to names that are live after the `if`. `None` at top level so
+    /// subsequent REPL lines (`new_with_state`) still see every bound global.
+    live_shadows: Option<HashMap<*const IF, Vec<String>>>,
 }
 
 pub struct Compiler {
@@ -339,6 +348,7 @@ impl Compiler {
                 position: 0,
             },
             debug_info: DebugInfo::default(),
+            live_shadows: None,
         };
 
         let mut symbol_table = SymbolTable::new();
@@ -553,9 +563,9 @@ impl Compiler {
                 // itself, so the slots are picked against what it leaves, not
                 // against what was in force before it.
                 self.compile_expr(&if_node.condition)?;
-                let shadows = self.declare_shadow_slots(if_node)?;
+                let (shadows, saved) = self.declare_shadow_slots(if_node)?;
                 let jump_not_truthy = self.emit_with_span(OpJumpNotTruthy, &[9527], &if_node.span);
-                self.compile_if_branch(&if_node.consequent, &shadows)?;
+                self.compile_if_branch(&if_node.consequent, &shadows, &saved)?;
 
                 let jump_pos = self.emit_with_span(OpJump, &[9527], &if_node.span);
 
@@ -563,7 +573,7 @@ impl Compiler {
                 self.change_operand(jump_not_truthy, after_consequence_location)?;
 
                 if let Some(alternate) = &if_node.alternate {
-                    self.compile_if_branch(alternate, &shadows)?;
+                    self.compile_if_branch(alternate, &shadows, &saved)?;
                 } else {
                     self.emit_with_span(OpNull, &[], &if_node.span);
                 }
@@ -585,7 +595,7 @@ impl Compiler {
             }
             Expression::FUNCTION(f) => {
                 let function_span = f.span.clone();
-                self.enter_scope();
+                self.enter_scope(&f.body);
                 self.callable_kinds.push(CallableKind::Function);
                 if !f.name.is_empty() {
                     self.symbol_table.define_function_name(f.name.clone());
@@ -783,34 +793,52 @@ impl Compiler {
         Ok(())
     }
 
-    /// Gives every name an arm of `if_node` can rebind a slot of its own,
-    /// seeded with the binding in force here, and emits the seeding copies.
+    /// Gives every name an arm of `if_node` can rebind — and that code after
+    /// the `if` may still read — a convergence slot seeded with the binding in
+    /// force here, and records how to restore non-converged arm bindings
+    /// between `consequent` and `alternate`.
     ///
     /// Each load/store pair is stack-neutral, so the condition value this is
     /// emitted on top of stays where the jump expects it.
-    ///
-    /// The slot is not the name's binding yet — up to the `let` that rebinds
-    /// it the name still means what it did before the branch — except for a
-    /// name that had no binding at all, which starts the arms on the slot so
-    /// that an arm not binding it reads the null seed instead of the other
-    /// arm's slot.
-    fn declare_shadow_slots(&mut self, if_node: &IF) -> Result<Vec<Shadow>, CompileError> {
+    fn declare_shadow_slots(
+        &mut self,
+        if_node: &IF,
+    ) -> Result<(Vec<Shadow>, Vec<ArmSaved>), CompileError> {
+        let all_names = shadowed_names(if_node);
+        let converge_names = match self.scopes[self.scope_index].live_shadows.as_ref() {
+            Some(live_map) => live_map
+                .get(&(if_node as *const IF))
+                .cloned()
+                .unwrap_or_default(),
+            None => all_names.clone(),
+        };
+        let converge_set: HashSet<&str> = converge_names.iter().map(String::as_str).collect();
+        let mut saved = Vec::new();
+        for name in all_names {
+            if converge_set.contains(name.as_str()) {
+                continue;
+            }
+            if let Some(local) = self.symbol_table.resolve_local(&name) {
+                saved.push(ArmSaved::Restore(name, local));
+            } else if self.symbol_table.is_defined_in_outer(&name) {
+                saved.push(ArmSaved::Unbind(name));
+            }
+        }
         let mut shadows = Vec::new();
-        for name in shadowed_names(if_node) {
+        for name in converge_names {
             let slot = self.symbol_table.declare_slot(&name);
             self.check_slot_index(&slot)?;
             let before = match self.symbol_table.resolve(name.clone()) {
                 Some(before) => {
                     self.load_symbol(&before, &if_node.span)?;
-                    before
+                    Some(before)
                 }
                 // A name the arms introduce has nothing to preserve, and the
                 // arms have to converge on it all the same or neither of them
                 // means anything after the branch.
                 None => {
                     self.emit_with_span(OpNull, &[], &if_node.span);
-                    self.symbol_table.rebind(&name, Rc::clone(&slot));
-                    Rc::clone(&slot)
+                    None
                 }
             };
             self.store_symbol(&slot, &if_node.span)?;
@@ -820,7 +848,20 @@ impl Compiler {
                 slot,
             });
         }
-        Ok(shadows)
+        Ok((shadows, saved))
+    }
+
+    fn restore_non_converged(&mut self, saved: &[ArmSaved]) {
+        for entry in saved {
+            match entry {
+                ArmSaved::Restore(name, symbol) => {
+                    self.symbol_table.rebind(name, Rc::clone(symbol));
+                }
+                ArmSaved::Unbind(name) => {
+                    self.symbol_table.unbind(name);
+                }
+            }
+        }
     }
 
     /// Compiles one arm of an `if`, then copies whatever each shadowed name
@@ -832,23 +873,47 @@ impl Compiler {
         &mut self,
         block_statement: &BlockStatement,
         shadows: &[Shadow],
+        saved: &[ArmSaved],
     ) -> Result<(), CompileError> {
+        let entry: Vec<Option<Rc<Symbol>>> = shadows
+            .iter()
+            .map(|shadow| {
+                shadow
+                    .before
+                    .clone()
+                    .or_else(|| self.symbol_table.resolve_local(&shadow.name))
+            })
+            .collect();
         self.compile_block_body_as_value(block_statement)?;
-        for shadow in shadows {
-            let current = self
-                .symbol_table
-                .resolve(shadow.name.clone())
-                .unwrap_or_else(|| Rc::clone(&shadow.before));
-            if !Rc::ptr_eq(&current, &shadow.before) {
-                self.load_symbol(&current, &block_statement.span)?;
-                self.store_symbol(&shadow.slot, &block_statement.span)?;
+        for (shadow, entry_symbol) in shadows.iter().zip(entry.iter()) {
+            let current = match shadow.before {
+                Some(_) => self
+                    .symbol_table
+                    .resolve(shadow.name.clone())
+                    .or_else(|| shadow.before.clone()),
+                None => self.symbol_table.resolve_local(&shadow.name),
+            };
+            let changed = match (&current, entry_symbol) {
+                (Some(cur), Some(ent)) => !Rc::ptr_eq(cur, ent),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if changed {
+                if let Some(cur) = current {
+                    self.load_symbol(&cur, &block_statement.span)?;
+                    self.store_symbol(&shadow.slot, &block_statement.span)?;
+                }
             }
             // Blocks are not scopes, but the *other* arm has to compile
             // against the bindings this one started from rather than the ones
-            // it made.
-            self.symbol_table
-                .rebind(&shadow.name, Rc::clone(&shadow.before));
+            // it made. When `before` is `None`, leaving the first arm's own
+            // slot untouched lets an `else` that reads it still see `null`
+            // without aliasing the convergence slot.
+            if let Some(before) = &shadow.before {
+                self.symbol_table.rebind(&shadow.name, Rc::clone(before));
+            }
         }
+        self.restore_non_converged(saved);
         Ok(())
     }
 
@@ -925,7 +990,7 @@ impl Compiler {
         method: &MethodDefinition,
     ) -> Result<(), CompileError> {
         let method_span = method.span.clone();
-        self.enter_scope();
+        self.enter_scope(&method.body);
         let callable_kind = match method.kind {
             MethodKind::Method => CallableKind::Method,
             MethodKind::Constructor => CallableKind::Constructor,
@@ -1060,7 +1125,7 @@ impl Compiler {
             .add_pc_span(pc, span);
     }
 
-    fn enter_scope(&mut self) {
+    fn enter_scope(&mut self, body: &BlockStatement) {
         let scope = CompilationScope {
             instructions: Instructions {
                 data: vec![],
@@ -1074,6 +1139,7 @@ impl Compiler {
                 position: 0,
             },
             debug_info: DebugInfo::default(),
+            live_shadows: Some(live_if_shadows(body)),
         };
         self.scopes.push(scope);
         self.scope_index += 1;

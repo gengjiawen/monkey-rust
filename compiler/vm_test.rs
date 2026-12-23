@@ -527,6 +527,33 @@ mod tests {
                 input: "let x = 1; if (if (true) { let x = 2; true }) { 0 } else { 0 } x",
                 expected: Object::Integer(2),
             },
+            // Non-converged arm bindings (nothing reads `x` after the `if`)
+            // must still be isolated between `consequent` and `alternate`.
+            VmTestCase {
+                input: "let x = 1; fn() { if (false) { let x = 2; 0 } else { x } }()",
+                expected: Object::Integer(1),
+            },
+            VmTestCase {
+                input: "let outer = fn() { let x = 1; let f = fn() { if (false) { let x = 2; 0 } else { x } }; f() }; outer()",
+                expected: Object::Integer(1),
+            },
+            // A closure created after an `if` that itself converges `x` keeps
+            // `x` live across the outer `if` so its seed reads the right slot.
+            VmTestCase {
+                input: "let outer = fn(c1, c2) { let x = 1; if (c1) { let x = 2; } let f = fn() { if (c2) { let x = 3; } else { let x = 4; } x }; f() }; outer(false, true)",
+                expected: Object::Integer(3),
+            },
+            // An arm-introduced name never aliases the mutable convergence slot
+            // before the arm ends, so a closure capturing it sees `null` at
+            // global scope just as in a function scope.
+            VmTestCase {
+                input: "if (false) { let x = 1; } else { let f = fn() { x }; let x = 2; } f()",
+                expected: Object::Null,
+            },
+            VmTestCase {
+                input: "fn() { if (false) { let x = 1; } else { let f = fn() { x }; let x = 2; } f() }()",
+                expected: Object::Null,
+            },
         ];
 
         run_vm_tests(tests);

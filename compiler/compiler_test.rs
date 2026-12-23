@@ -1175,4 +1175,51 @@ mod tests {
 
         run_compiler_test(tests);
     }
+
+    #[test]
+    fn if_else_dispatch_chain_keeps_local_slots_linear() {
+        // Without live-out filtering, a 25-branch `if / else` chain with one
+        // branch-local `let` per arm would allocate 25 + 25*26/2 = 350 local
+        // slots and fail the 256-local limit.
+        let mut body = "0".to_string();
+        for i in (1..=25).rev() {
+            body = format!("if (x == {i}) {{ let v{i} = {i}; v{i} }} else {{ {body} }}");
+        }
+        let source = format!("let f = fn(x) {{ {body} }}; f(25);");
+        let program = parse(&source).unwrap();
+        let mut compiler = Compiler::new();
+        let bytecode = compiler
+            .compile(&program)
+            .expect("25-branch dispatch should stay well under 256 locals");
+        let Some(Object::CompiledFunction(func)) = bytecode
+            .constants
+            .iter()
+            .find_map(|c| matches!(c.as_ref(), Object::CompiledFunction(_)).then_some(c.as_ref()))
+        else {
+            panic!("expected compiled function constant");
+        };
+        // 1 parameter (`x`) + 25 branch-local `let`s, zero convergence slots.
+        assert_eq!(func.num_locals, 26);
+    }
+
+    #[test]
+    fn unread_branch_temporary_does_not_capture_outer_local() {
+        // `tmp` is only used inside `helper`'s branch and never read after it,
+        // so `helper` must not capture `outer`'s `tmp` as a free variable.
+        let source =
+            "let outer = fn() { let tmp = 1; let helper = fn(c) { if (c) { let tmp = 2; tmp } }; helper }; outer();";
+        let program = parse(source).unwrap();
+        let mut compiler = Compiler::new();
+        let bytecode = compiler.compile(&program).unwrap();
+        let helper_const_index = bytecode
+            .constants
+            .iter()
+            .position(|c| matches!(c.as_ref(), Object::CompiledFunction(f) if f.name == "helper"))
+            .expect("expected helper function constant");
+        let debug = bytecode
+            .function_debug_info
+            .get(&helper_const_index)
+            .expect("expected helper debug info");
+        assert!(debug.free_names.is_empty(), "unexpected captures: {:?}", debug.free_names);
+    }
 }
