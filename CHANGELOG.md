@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.0.3](https://github.com/gengjiawen/monkey-rust/compare/v2.0.2...v2.0.3) (2026-12-25)
+
+
+### Bug Fixes
+
+* **compiler:** converge a block's rebinding on a slot picked before the branch ([#344](https://github.com/gengjiawen/monkey-rust/issues/344)) ([c943c5a](https://github.com/gengjiawen/monkey-rust/commit/c943c5ad0c9b58632f4b73279f4d496a198ce032))
+* **gc:** bound value rendering and enforce a memory budget ([#347](https://github.com/gengjiawen/monkey-rust/issues/347)) ([6ae9010](https://github.com/gengjiawen/monkey-rust/commit/6ae9010774dad904f700ed420352a37500563c00))
+* **packages:** share one wasm instance across the analyzer packages ([#349](https://github.com/gengjiawen/monkey-rust/issues/349)) ([3094257](https://github.com/gengjiawen/monkey-rust/commit/3094257c57a460961d5ea0047ed4ab5ab805ebea))
+* **parser:** preserve expression statement terminators ([#355](https://github.com/gengjiawen/monkey-rust/issues/355)) ([5d5902a](https://github.com/gengjiawen/monkey-rust/commit/5d5902a5502d950a630fa80ea14d9dae1b8186ac))
+* **parser:** refuse deeply nested input and out-of-range int literals ([#343](https://github.com/gengjiawen/monkey-rust/issues/343)) ([5be4bed](https://github.com/gengjiawen/monkey-rust/commit/5be4bed1d5142504cf25e314c0d398ea4f4d6bcf))
+* **prettier:** keep formatter output meaning-preserving ([#348](https://github.com/gengjiawen/monkey-rust/issues/348)) ([304f5f6](https://github.com/gengjiawen/monkey-rust/commit/304f5f6534aab31b99970ec9b0bba5da95bc1086))
+* **repl:** preserve escaped closures after runtime errors ([5ba2bf9](https://github.com/gengjiawen/monkey-rust/commit/5ba2bf907b286fc1b22f7259352810a9b65381c4))
+* **semantics:** align overflow, equality, bang and hash display across backends ([#350](https://github.com/gengjiawen/monkey-rust/issues/350)) ([1a06fc9](https://github.com/gengjiawen/monkey-rust/commit/1a06fc9879934c019d28b0f81e61a39729646e15))
+* **typechecker:** infer callees before call arguments ([86145d3](https://github.com/gengjiawen/monkey-rust/commit/86145d3bf2dc353792c1c3e9e53f28b0b7077750))
+* **typechecker:** preserve block completion across debugger statements ([e1e88ad](https://github.com/gengjiawen/monkey-rust/commit/e1e88ad2020fc803f32500da7ab0119395aa8505))
+* **vm:** raise builtin failures instead of pushing them as values ([#346](https://github.com/gengjiawen/monkey-rust/issues/346)) ([c80243a](https://github.com/gengjiawen/monkey-rust/commit/c80243abfc66ca43f07cc2e478b9f5f80355ffb0))
+
 ## [2.0.2](https://github.com/gengjiawen/monkey-rust/compare/v2.0.1...v2.0.2) (2026-09-02)
 
 
